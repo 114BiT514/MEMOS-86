@@ -1,7 +1,8 @@
-# MEMOS-86 —— 实模式下基于伙伴系统的可视化内存管理器
+# MEMOS-86 —— IA-32 平台上基于伙伴系统的可视化内存管理器
 
 > 汇编语言与接口技术 · 实验二：存储器管理方式设计
-> 纯 8086 汇编 · DOSBox 实模式 · 伙伴系统 + 句柄整理 + 堆防护 + 双策略基准 + 内存地图可视化
+> 纯 IA-32 汇编（MASM）· Windows 控制台 · 无 CRT · 伙伴系统 + 句柄整理 + 堆防护 + 双策略基准 + 内存地图可视化
+> （"86" 指 x86 家族；目标架构为课程所教的 32 位 IA-32）
 
 ## 文档导航
 
@@ -15,8 +16,10 @@
 
 ## 快速开始（开发环境）
 
-1. 安装 DOSBox 0.74-3，准备 MASM 5.1（masm.exe / link.exe 放入 `tools/dos/`）
-2. 按 `docs/ARCHITECTURE.md` §2 挂载目录，运行 `tools/build.bat` 构建
+1. 工具链二选一：
+   - **Visual Studio**：打开 "x86 Native Tools Command Prompt"
+   - **MASM32 SDK**：按 `tools/build.bat` 配置区说明取消两行注释
+2. 在项目根目录运行 `tools\build.bat` 构建
 3. 运行 `memos.exe`，输入 `help` 查看命令
 
 ## 提交要求对照
