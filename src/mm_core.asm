@@ -524,8 +524,8 @@ mf_fail0:
     jmp     mf_pop
 mf_fail:
     inc     s_fail
+    add     esp, 4              ; pop size - ADD clobbers CF, so it MUST go before stc
     stc
-    add     esp, 4              ; pop size
 mf_pop:
     pop     esi
     pop     edi

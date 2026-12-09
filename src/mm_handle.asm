@@ -1,5 +1,5 @@
 ; =====================================================================
-; src/mm_handle.asm - handle table (M1 temporary implementation) [TASK M1-2]
+; src/mm_handle.asm - handle table + lock semantics        [TASK M2]
 ; ---------------------------------------------------------------------
 ; M2-1 will keep the interface (h_take/h_release/h_valid + mm_lock/
 ; mm_unlock) and refine internals. h_init zeroes the table.
@@ -11,7 +11,7 @@
         INCLUDE memos.inc
         INCLUDE win32.inc
 
-PUBLIC  h_init, h_take, h_release, h_valid, handles
+PUBLIC  h_init, h_take, h_release, h_valid, mm_lock, mm_unlock, handles
 
 .DATA
 handles         DB MAX_HANDLES*HENT DUP(?)   ; 256 entries x 16 bytes
@@ -107,5 +107,61 @@ hv_bad:
     stc
     ret
 h_valid ENDP
+
+; ---------------------------------------------------------------------
+; mm_lock - increment the lock counter of an allocated block
+; in:  EBX = handle
+; out: CF=0 ok (lock count saturated at 255) / CF=1 + EAX = E_BADHND
+; clobbers: EAX, ECX
+; ---------------------------------------------------------------------
+mm_lock PROC
+    cmp     ebx, MAX_HANDLES
+    jae     ml_bad
+    mov     eax, OFFSET handles
+    mov     ecx, ebx
+    shl     ecx, 4
+    cmp     byte ptr [eax+ecx+H_STATUS], 1
+    jne     ml_bad
+    cmp     byte ptr [eax+ecx+H_LOCK], 255
+    jae     ml_ret                  ; saturate
+    inc     byte ptr [eax+ecx+H_LOCK]
+ml_ret:
+    clc
+    ret
+ml_bad:
+    mov     eax, E_BADHND
+    stc
+    ret
+mm_lock ENDP
+
+; ---------------------------------------------------------------------
+; mm_unlock - decrement the lock counter of an allocated block
+; in:  EBX = handle
+; out: CF=0 ok / CF=1 + EAX = E_BADHND (invalid handle) or
+;      E_UNLOCKFLOW (lock count already 0)
+; clobbers: EAX, ECX
+; ---------------------------------------------------------------------
+mm_unlock PROC
+    cmp     ebx, MAX_HANDLES
+    jae     mu_bad
+    mov     eax, OFFSET handles
+    mov     ecx, ebx
+    shl     ecx, 4
+    cmp     byte ptr [eax+ecx+H_STATUS], 1
+    jne     mu_bad
+    cmp     byte ptr [eax+ecx+H_LOCK], 0
+    je      mu_underflow
+    dec     byte ptr [eax+ecx+H_LOCK]
+    clc
+    ret
+mu_underflow:
+    mov     eax, E_UNLOCKFLOW
+    stc
+    ret
+mu_bad:
+    mov     eax, E_BADHND
+    stc
+    ret
+mm_unlock ENDP
 
         END
