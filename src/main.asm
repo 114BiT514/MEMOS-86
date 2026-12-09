@@ -5,10 +5,11 @@
 ; ARCHITECTURE.md section 8:
 ;   T1: alloc 1024 x3            -> h=0/1/2, off=0/2048/4096
 ;   T2: free h=1; alloc 512      -> new block at off=2048 (split reuse)
-;   T2L: M2 handle/lock subtests 1-13 (t2l_fail reports each failure)
+;   T2L: M2 handle/lock subtests 1-13 (t_fail reports each failure)
 ;   T3: free all                 -> largest=freeram=1MB, head16=0, bit set
 ;   T4: 1000 random alloc/free   -> counters printed, audit clean
 ;   T5: free all, final audit    -> mm_check == 0
+;   T6G: M3 guard/diag subtests 1-12 (corruption, ffree, leaks, stats)
 ; Exit code 0 = all assertions passed, 1 = failures.
 ; Printing helpers here are temporary (replaced by ui_* at M4).
 ; =====================================================================
@@ -19,10 +20,14 @@
         INCLUDE memos.inc
         INCLUDE win32.inc
 
-EXTERN  mm_init:PROC, mm_alloc:PROC, mm_free:PROC, mm_largest:PROC
-EXTERN  mm_lock:PROC, mm_unlock:PROC
-EXTERN  mm_freeram:PROC, mm_check:PROC, s_rand:PROC
+EXTERN  mm_init:PROC, mm_alloc:PROC, mm_free:PROC, mm_ffree:PROC
+EXTERN  mm_largest:PROC, mm_lock:PROC, mm_unlock:PROC
+EXTERN  mm_freeram:PROC, mm_check:PROC, mm_leaks:PROC, bit_test:PROC
+EXTERN  s_rand:PROC
 EXTERN  handles:BYTE, free_head:DWORD, bm_free:BYTE, pool_base:DWORD
+EXTERN  chk_map:BYTE, chk_log:BYTE, leak_buf:BYTE
+EXTERN  s_alloc:DWORD, s_free:DWORD, s_fail:DWORD, s_corrupt:DWORD
+EXTERN  s_moved:DWORD, s_use:DWORD, s_peak:DWORD, s_req:DWORD
 PUBLIC  hstdout, written
 
 .DATA
@@ -33,6 +38,10 @@ t4_aok          DD 0
 t4_afail        DD 0
 t4_freed        DD 0
 t2l_h           DD ?                ; handle under test (T2L subtests 3-7)
+t3_h            DD ?                ; handle under test (T3G)
+t3_s0           DD 8 DUP(?)         ; stats snapshot at T3G entry
+failpfx         DD ?                ; t_fail line prefix pointer
+failpfxlen      DD ?                ; t_fail line prefix length
 live_cnt        DD 0
 lv              DD 256 DUP(?)       ; live handle list (test driver only)
 hexbuf          DB 8 DUP('0')
@@ -82,6 +91,14 @@ msg_offmis      DB ' OFF-MISMATCH'
 msg_offmis_len  EQU $ - msg_offmis
 msg_t2lf        DB '[T2L] subtest '
 msg_t2lf_len    EQU $ - msg_t2lf
+msg_t3gf        DB '[T3G] subtest '
+msg_t3gf_len    EQU $ - msg_t3gf
+msg_t3gh        DB '[T3G] guard/diag tests', 0Dh, 0Ah
+msg_t3gh_len    EQU $ - msg_t3gh
+msg_t3gl        DB '[T3G] leaks='
+msg_t3gl_len    EQU $ - msg_t3gl
+msg_t3gc        DB '[T3G] check_errors='
+msg_t3gc_len    EQU $ - msg_t3gc
 msg_exp         DB ' exp='
 msg_exp_len     EQU $ - msg_exp
 msg_got         DB ' got='
@@ -183,6 +200,37 @@ get_off PROC
 get_off ENDP
 
 ; ---------------------------------------------------------------------
+; lv_push - append EAX (handle) to the live-handle list
+; clobbers: EAX, ECX, EDX
+; ---------------------------------------------------------------------
+lv_push PROC
+    mov     ecx, live_cnt
+    mov     edx, OFFSET lv
+    mov     [edx+ecx*4], eax
+    inc     live_cnt
+    ret
+lv_push ENDP
+
+; ---------------------------------------------------------------------
+; tgchk - compare a value against its expectation, report on mismatch
+; in:  EAX = got, ECX = expected, EBX = subtest number
+; clobbers: EAX, ECX, EDX, ESI (via t_fail) ; preserves EBX, EDI, EBP
+; ---------------------------------------------------------------------
+tgchk PROC
+    push    eax
+    push    ecx
+    cmp     eax, ecx
+    je      tgk1
+    mov     eax, [esp+4]        ; got
+    mov     ecx, [esp]          ; expected
+    call    t_fail
+tgk1:
+    pop     ecx
+    pop     eax
+    ret
+tgchk ENDP
+
+; ---------------------------------------------------------------------
 ; t4_freeone - free one random live handle (swap-remove from lv)
 ; caller guarantees live_cnt > 0
 ; ---------------------------------------------------------------------
@@ -212,18 +260,19 @@ tfo1:
 t4_freeone ENDP
 
 ; ---------------------------------------------------------------------
-; t2l_fail - report one T2L subtest failure on its own line
+; t_fail - report one subtest failure on its own line
 ; in:  EBX = subtest number, EAX = got value, ECX = expected value
-;      (exp = 0 means "expected success")
+;      (exp = 0 means "expected success"); the line prefix comes from
+;      failpfx/failpfxlen (set once per test section)
 ; out: err_count incremented
 ; clobbers: EAX, ECX, EDX, ESI ; preserves EBX, EDI, EBP
 ; ---------------------------------------------------------------------
-t2l_fail PROC
+t_fail PROC
     push    ebx
     push    eax                 ; got
     push    ecx                 ; expected
-    mov     esi, OFFSET msg_t2lf
-    mov     ecx, msg_t2lf_len
+    mov     esi, failpfx
+    mov     ecx, failpfxlen
     call    puts
     mov     eax, ebx
     call    p_dec
@@ -241,7 +290,7 @@ t2l_fail PROC
     inc     err_count
     pop     ebx
     ret
-t2l_fail ENDP
+t_fail ENDP
 
 ; ---------------------------------------------------------------------
 ; main flow
@@ -386,6 +435,8 @@ t2_offok:
     ;  12: mm_free on a free slot (handle 0 after the drain) -> E_BADHND
     ;  13: double free -> the second free fails with E_BADHND
 t2l:
+    mov     failpfx, OFFSET msg_t2lf
+    mov     failpfxlen, msg_t2lf_len
     mov     esi, OFFSET msg_t2l
     mov     ecx, msg_t2l_len
     call    puts
@@ -404,7 +455,7 @@ t2l_ex:
     push    ebx                 ; keep the success count
     mov     ebx, 1
     mov     ecx, E_HNDFULL
-    call    t2l_fail            ; got = EAX
+    call    t_fail            ; got = EAX
     pop     ebx
     jmp     t2l_chk1
 t2l_exok:
@@ -421,7 +472,7 @@ t2l_chk1:
     mov     eax, ebx            ; got = success count
     mov     ecx, edx            ; expected
     mov     ebx, 1
-    call    t2l_fail
+    call    t_fail
 
     ; --- subtest 2: drain every live handle ---
 t2l_dr:
@@ -435,7 +486,7 @@ t2l_dr:
     jnc     t2l_drok
     mov     ebx, 2
     xor     ecx, ecx            ; expected: success
-    call    t2l_fail            ; got = EAX
+    call    t_fail            ; got = EAX
 t2l_drok:
     dec     live_cnt
     jmp     t2l_dr
@@ -446,7 +497,7 @@ t2l_s3:
     jnc     t2l_a3
     mov     ebx, 3
     xor     ecx, ecx            ; expected: success
-    call    t2l_fail            ; got = EAX
+    call    t_fail            ; got = EAX
     jmp     t2l_s8              ; no handle: skip subtests 4-7
 t2l_a3:
     mov     t2l_h, eax
@@ -455,7 +506,7 @@ t2l_a3:
     jnc     t2l_s4
     mov     ebx, 3
     xor     ecx, ecx
-    call    t2l_fail
+    call    t_fail
     ; --- subtest 4: free while locked ---
 t2l_s4:
     mov     ebx, t2l_h
@@ -465,13 +516,13 @@ t2l_s4:
     je      t2l_s5              ; correct
     mov     ebx, 4
     mov     ecx, E_LOCKED
-    call    t2l_fail            ; got = EAX
+    call    t_fail            ; got = EAX
     jmp     t2l_s5
 t2l_s4a:
     xor     eax, eax            ; got = 0 (no error raised)
     mov     ebx, 4
     mov     ecx, E_LOCKED
-    call    t2l_fail
+    call    t_fail
     ; --- subtest 5: unlock (1 -> 0) ---
 t2l_s5:
     mov     ebx, t2l_h
@@ -479,7 +530,7 @@ t2l_s5:
     jnc     t2l_s6
     mov     ebx, 5
     xor     ecx, ecx
-    call    t2l_fail
+    call    t_fail
     ; --- subtest 6: unlock again (count already 0) ---
 t2l_s6:
     mov     ebx, t2l_h
@@ -489,13 +540,13 @@ t2l_s6:
     je      t2l_s7              ; correct
     mov     ebx, 6
     mov     ecx, E_UNLOCKFLOW
-    call    t2l_fail            ; got = EAX
+    call    t_fail            ; got = EAX
     jmp     t2l_s7
 t2l_s6a:
     xor     eax, eax
     mov     ebx, 6
     mov     ecx, E_UNLOCKFLOW
-    call    t2l_fail
+    call    t_fail
     ; --- subtest 7: free after unlock ---
 t2l_s7:
     mov     ebx, t2l_h
@@ -503,7 +554,7 @@ t2l_s7:
     jnc     t2l_s7ok
     mov     ebx, 7
     xor     ecx, ecx
-    call    t2l_fail
+    call    t_fail
 t2l_s7ok:
     ; --- subtest 8: mm_lock on invalid handle 256 ---
 t2l_s8:
@@ -514,13 +565,13 @@ t2l_s8:
     je      t2l_s9              ; correct
     mov     ebx, 8
     mov     ecx, E_BADHND
-    call    t2l_fail            ; got = EAX
+    call    t_fail            ; got = EAX
     jmp     t2l_s9
 t2l_s8a:
     xor     eax, eax
     mov     ebx, 8
     mov     ecx, E_BADHND
-    call    t2l_fail
+    call    t_fail
     ; --- subtest 9: mm_unlock on invalid handle 0FFFFFFFFh ---
 t2l_s9:
     mov     ebx, 0FFFFFFFFh
@@ -530,13 +581,13 @@ t2l_s9:
     je      t2l_s10             ; correct
     mov     ebx, 9
     mov     ecx, E_BADHND
-    call    t2l_fail            ; got = EAX
+    call    t_fail            ; got = EAX
     jmp     t2l_s10
 t2l_s9a:
     xor     eax, eax
     mov     ebx, 9
     mov     ecx, E_BADHND
-    call    t2l_fail
+    call    t_fail
     ; --- subtest 10: mm_free on invalid handle 256 ---
 t2l_s10:
     mov     ebx, 256
@@ -546,13 +597,13 @@ t2l_s10:
     je      t2l_s11             ; correct
     mov     ebx, 10
     mov     ecx, E_BADHND
-    call    t2l_fail            ; got = EAX
+    call    t_fail            ; got = EAX
     jmp     t2l_s11
 t2l_s10a:
     xor     eax, eax
     mov     ebx, 10
     mov     ecx, E_BADHND
-    call    t2l_fail
+    call    t_fail
     ; --- subtest 11: mm_free on invalid handle 0FFFFFFFFh ---
 t2l_s11:
     mov     ebx, 0FFFFFFFFh
@@ -562,13 +613,13 @@ t2l_s11:
     je      t2l_s12             ; correct
     mov     ebx, 11
     mov     ecx, E_BADHND
-    call    t2l_fail            ; got = EAX
+    call    t_fail            ; got = EAX
     jmp     t2l_s12
 t2l_s11a:
     xor     eax, eax
     mov     ebx, 11
     mov     ecx, E_BADHND
-    call    t2l_fail
+    call    t_fail
     ; --- subtest 12: mm_free on a free slot ---
 t2l_s12:
     mov     ebx, 0              ; freed during the drain -> status 0
@@ -578,13 +629,13 @@ t2l_s12:
     je      t2l_s13             ; correct
     mov     ebx, 12
     mov     ecx, E_BADHND
-    call    t2l_fail            ; got = EAX
+    call    t_fail            ; got = EAX
     jmp     t2l_s13
 t2l_s12a:
     xor     eax, eax
     mov     ebx, 12
     mov     ecx, E_BADHND
-    call    t2l_fail
+    call    t_fail
     ; --- subtest 13: double free ---
 t2l_s13:
     mov     ecx, 16
@@ -592,7 +643,7 @@ t2l_s13:
     jnc     t2l_a13
     mov     ebx, 13
     xor     ecx, ecx            ; expected: success
-    call    t2l_fail            ; got = EAX
+    call    t_fail            ; got = EAX
     jmp     t2l_end
 t2l_a13:
     mov     ebx, eax
@@ -600,7 +651,7 @@ t2l_a13:
     jnc     t2l_a13b
     mov     ebx, 13
     xor     ecx, ecx
-    call    t2l_fail
+    call    t_fail
     jmp     t2l_end             ; cannot test double-free without the block
 t2l_a13b:
     call    mm_free             ; second free: must fail with E_BADHND
@@ -609,13 +660,13 @@ t2l_a13b:
     je      t2l_end             ; correct
     mov     ebx, 13
     mov     ecx, E_BADHND
-    call    t2l_fail            ; got = EAX
+    call    t_fail            ; got = EAX
     jmp     t2l_end
 t2l_s13a:
     xor     eax, eax            ; got = 0 (no error raised)
     mov     ebx, 13
     mov     ecx, E_BADHND
-    call    t2l_fail
+    call    t_fail
 t2l_end:
     call    p_crlf
 
@@ -788,15 +839,343 @@ t5_frok:
     add     err_count, eax
     call    p_crlf
 
+    ; ================= T6G: M3 guard/diag tests =================
+    ; Pool is empty and every handle slot is free here (post-T5).
+    ; Subtests (ARCHITECTURE.md section 8, M3 acceptance):
+    ;   1: alloc 100B succeeds
+    ;   2: counter delta after the alloc (s_alloc +1, s_req +100, s_use +100)
+    ;   3: setup - overwrite the tail canary of the block
+    ;   4: mm_free on the corrupted block -> E_CORRUPT
+    ;   5: counter delta after the rejection (s_fail +1, s_corrupt +1,
+    ;      s_use still +100: the block was NOT freed)
+    ;   6: mm_check reports exactly 1 error, kind 2, chk_log/chk_map filled
+    ;   7: mm_ffree succeeds (s_corrupt +1, s_free +1, s_use back to 0)
+    ;   8: realloc reuses the same handle slot
+    ;   9: normal free of the reused block
+    ;  10: mm_leaks lists exactly the 3 live handles (h + size)
+    ;  11: mm_leaks reports 0 after they are freed
+    ;  12: full stats audit vs hand-computed deltas + mm_check == 0
+t3g:
+    mov     esi, OFFSET msg_t3gh
+    mov     ecx, msg_t3gh_len
+    call    puts
+    mov     failpfx, OFFSET msg_t3gf
+    mov     failpfxlen, msg_t3gf_len
+    ; snapshot all 8 stats dwords (s_alloc..s_req are consecutive):
+    mov     esi, OFFSET s_alloc
+    mov     edi, OFFSET t3_s0
+    mov     ecx, 8
+    cld
+    rep     movsd
+
+    ; --- subtest 1: alloc 100B ---
+    mov     ecx, 100
+    call    mm_alloc
+    jnc     t3g_a1
+    mov     ebx, 1
+    xor     ecx, ecx            ; expected: success
+    call    t_fail              ; got = EAX
+    jmp     t3g_done            ; cannot continue without the block
+t3g_a1:
+    mov     t3_h, eax
+
+    ; --- subtest 2: counters after the alloc ---
+    mov     eax, s_alloc
+    sub     eax, t3_s0[0]       ; +1
+    mov     ecx, 1
+    mov     ebx, 2
+    call    tgchk
+    mov     eax, s_req
+    sub     eax, t3_s0[28]      ; +100
+    mov     ecx, 100
+    mov     ebx, 2
+    call    tgchk
+    mov     eax, s_use
+    sub     eax, t3_s0[20]      ; +100
+    mov     ecx, 100
+    mov     ebx, 2
+    call    tgchk
+
+    ; --- subtest 3: corrupt the tail canary ---
+    mov     eax, t3_h
+    call    get_off             ; EAX = block offset
+    add     eax, 108            ; 8B header + 100B payload = tail position
+    add     eax, pool_base
+    mov     dword ptr [eax], 5A5A5A5Ah
+
+    ; --- subtest 4: mm_free must fail with E_CORRUPT ---
+    mov     ebx, t3_h
+    call    mm_free
+    jnc     t3g_s4a
+    cmp     eax, E_CORRUPT
+    je      t3g_s5              ; correct
+    mov     ebx, 4
+    mov     ecx, E_CORRUPT
+    call    t_fail              ; got = EAX
+    jmp     t3g_s5
+t3g_s4a:
+    xor     eax, eax            ; got = 0 (no error raised)
+    mov     ebx, 4
+    mov     ecx, E_CORRUPT
+    call    t_fail
+    ; --- subtest 5: counters after the rejection ---
+t3g_s5:
+    mov     eax, s_fail
+    sub     eax, t3_s0[8]       ; +1
+    mov     ecx, 1
+    mov     ebx, 5
+    call    tgchk
+    mov     eax, s_corrupt
+    sub     eax, t3_s0[12]      ; +1
+    mov     ecx, 1
+    mov     ebx, 5
+    call    tgchk
+    mov     eax, s_use
+    sub     eax, t3_s0[20]      ; still +100: the block was NOT freed
+    mov     ecx, 100
+    mov     ebx, 5
+    call    tgchk
+
+    ; --- subtest 6: mm_check == 1, kind 2, chk_log/chk_map filled ---
+    call    mm_check
+    mov     ebx, eax            ; stash the count (puts clobbers EAX)
+    mov     esi, OFFSET msg_t3gc
+    mov     ecx, msg_t3gc_len
+    call    puts
+    mov     eax, ebx
+    call    p_dec
+    call    p_crlf
+    mov     ecx, 1
+    mov     eax, ebx
+    mov     ebx, 6
+    call    tgchk               ; EAX = error count
+    mov     eax, t3_h
+    call    get_off             ; expected off
+    mov     edx, dword ptr chk_log[0]
+    cmp     edx, eax
+    je      t3g_l1
+    mov     ebx, 6
+    mov     ecx, eax            ; expected off
+    mov     eax, edx            ; got
+    call    t_fail
+t3g_l1:
+    mov     eax, dword ptr chk_log[4]
+    cmp     eax, t3_h
+    je      t3g_l2
+    mov     ebx, 6
+    mov     ecx, t3_h
+    call    t_fail              ; got = logged handle
+t3g_l2:
+    mov     eax, dword ptr chk_log[8]
+    cmp     eax, 2
+    je      t3g_l3
+    mov     ebx, 6
+    mov     ecx, 2              ; kind 2 = canary
+    call    t_fail              ; got = logged kind
+t3g_l3:
+    mov     eax, t3_h
+    call    get_off
+    shr     eax, 4              ; granule
+    mov     edx, eax
+    mov     eax, OFFSET chk_map
+    call    bit_test
+    test    al, al
+    jnz     t3g_l4
+    mov     ebx, 6
+    mov     ecx, 1              ; expected: bit set
+    xor     eax, eax            ; got: 0
+    call    t_fail
+t3g_l4:
+
+    ; --- subtest 7: mm_ffree succeeds (+ counters) ---
+    mov     ebx, t3_h
+    call    mm_ffree
+    jnc     t3g_f1
+    mov     ebx, 7
+    xor     ecx, ecx
+    call    t_fail              ; got = EAX
+    jmp     t3g_s8
+t3g_f1:
+    mov     eax, s_corrupt
+    sub     eax, t3_s0[12]      ; cumulative +2 (rejection + ffree)
+    mov     ecx, 2
+    mov     ebx, 7
+    call    tgchk
+    mov     eax, s_free
+    sub     eax, t3_s0[4]       ; +1
+    mov     ecx, 1
+    mov     ebx, 7
+    call    tgchk
+    mov     eax, s_use
+    sub     eax, t3_s0[20]      ; back to 0
+    mov     ecx, 0
+    mov     ebx, 7
+    call    tgchk
+    ; --- subtest 8: realloc reuses the same handle slot ---
+t3g_s8:
+    mov     ecx, 100
+    call    mm_alloc
+    jnc     t3g_r1
+    mov     ebx, 8
+    xor     ecx, ecx
+    call    t_fail
+    jmp     t3g_s9
+t3g_r1:
+    cmp     eax, t3_h           ; slot must be reused
+    je      t3g_r2
+    mov     ebx, 8
+    mov     ecx, t3_h
+    call    t_fail              ; got = allocated handle
+    jmp     t3g_s9
+t3g_r2:
+    mov     t3_h, eax
+    ; --- subtest 9: normal free ---
+t3g_s9:
+    mov     ebx, t3_h
+    call    mm_free
+    jnc     t3g_f3
+    mov     ebx, 9
+    xor     ecx, ecx
+    call    t_fail
+t3g_f3:
+    ; --- subtest 10: leak list with 3 live handles ---
+    mov     ecx, 16
+    call    mm_alloc
+    jnc     t3g_la
+    mov     ebx, 10
+    xor     ecx, ecx
+    call    t_fail
+t3g_la:
+    mov     ebx, eax
+    call    lv_push
+    mov     ecx, 32
+    call    mm_alloc
+    jnc     t3g_lb
+    mov     ebx, 10
+    xor     ecx, ecx
+    call    t_fail
+t3g_lb:
+    mov     ebx, eax
+    call    lv_push
+    mov     ecx, 64
+    call    mm_alloc
+    jnc     t3g_lc
+    mov     ebx, 10
+    xor     ecx, ecx
+    call    t_fail
+t3g_lc:
+    mov     ebx, eax
+    call    lv_push
+    call    mm_leaks            ; EAX = live count
+    mov     ebx, eax            ; stash the count (puts clobbers EAX)
+    mov     esi, OFFSET msg_t3gl
+    mov     ecx, msg_t3gl_len
+    call    puts
+    mov     eax, ebx
+    call    p_dec
+    call    p_crlf
+    mov     ecx, 3
+    mov     eax, ebx
+    mov     ebx, 10
+    call    tgchk
+    mov     ecx, lv[0]              ; expected h0
+    mov     eax, dword ptr leak_buf[0]
+    mov     ebx, 10
+    call    tgchk
+    mov     ecx, 16                 ; expected size0
+    mov     eax, dword ptr leak_buf[4]
+    call    tgchk
+    mov     ecx, lv[4]              ; expected h1
+    mov     eax, dword ptr leak_buf[8]
+    call    tgchk
+    mov     ecx, 32                 ; expected size1
+    mov     eax, dword ptr leak_buf[12]
+    call    tgchk
+    mov     ecx, lv[8]              ; expected h2
+    mov     eax, dword ptr leak_buf[16]
+    call    tgchk
+    mov     ecx, 64                 ; expected size2
+    mov     eax, dword ptr leak_buf[20]
+    call    tgchk
+    ; --- subtest 11: free them; leaks -> 0 ---
+t3g_s11:
+t3g_floop:
+    cmp     dword ptr live_cnt, 0
+    je      t3g_lz
+    mov     ecx, live_cnt
+    dec     ecx
+    mov     edx, OFFSET lv
+    mov     ebx, [edx+ecx*4]
+    call    mm_free
+    jnc     t3g_fok
+    mov     ebx, 11
+    xor     ecx, ecx
+    call    t_fail
+t3g_fok:
+    dec     live_cnt
+    jmp     t3g_floop
+t3g_lz:
+    call    mm_leaks
+    mov     ecx, 0
+    mov     ebx, 11
+    call    tgchk
+    ; --- subtest 12: full stats audit + final integrity check ---
+    mov     eax, s_alloc
+    sub     eax, t3_s0[0]       ; +5 (100/100/16/32/64)
+    mov     ecx, 5
+    mov     ebx, 12
+    call    tgchk
+    mov     eax, s_free
+    sub     eax, t3_s0[4]       ; +5 (ffree/normal/3 leak-set frees)
+    mov     ecx, 5
+    mov     ebx, 12
+    call    tgchk
+    mov     eax, s_fail
+    sub     eax, t3_s0[8]       ; +1 (the rejected free)
+    mov     ecx, 1
+    mov     ebx, 12
+    call    tgchk
+    mov     eax, s_corrupt
+    sub     eax, t3_s0[12]      ; +2 (rejection + ffree)
+    mov     ecx, 2
+    mov     ebx, 12
+    call    tgchk
+    mov     eax, s_moved
+    sub     eax, t3_s0[16]      ; +0 (defrag comes at M5)
+    mov     ecx, 0
+    mov     ebx, 12
+    call    tgchk
+    mov     eax, s_use
+    sub     eax, t3_s0[20]      ; net 0
+    mov     ecx, 0
+    mov     ebx, 12
+    call    tgchk
+    mov     eax, s_peak
+    sub     eax, t3_s0[24]      ; +0 (T1 already peaked at 1024)
+    mov     ecx, 0
+    mov     ebx, 12
+    call    tgchk
+    mov     eax, s_req
+    sub     eax, t3_s0[28]      ; +312 (100+100+16+32+64)
+    mov     ecx, 312
+    mov     ebx, 12
+    call    tgchk
+    call    mm_check
+    mov     ecx, 0
+    mov     ebx, 12
+    call    tgchk
+t3g_done:
+    call    p_crlf
+
     ; ================= summary =================
     call    p_crlf
     cmp     dword ptr err_count, 0
-    jne     t_fail
+    jne     summary_fail
     mov     esi, OFFSET msg_pass
     mov     ecx, msg_pass_len
     call    puts
     invoke  ExitProcess, 0
-t_fail:
+summary_fail:
     mov     esi, OFFSET msg_fail
     mov     ecx, msg_fail_len
     call    puts

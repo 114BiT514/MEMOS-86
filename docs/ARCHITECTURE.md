@@ -1,7 +1,7 @@
 # MEMOS-86 项目架构与开发指挥文档
 
 > **实验二：存储器管理方式设计**（汇编语言与接口技术课程）
-> 版本 v2.2（2026-12-09；v2.2 = M2 验收修订：T2L 测试驱动重写为 13 项子测试 + t2l_fail 单行报告，修复 mm_free 错误路径 `add esp` 破坏 CF 的 bug。v2.1 = M0 联调修订：文本输出改用 WriteFile、显式 .386、build.bat 自动初始化 VS x86 环境。v2.0 为 IA-32 适配版：原 v1.0 是 16 位 8086/DOSBox 方案，应课程实际教学环境全面改版）
+> 版本 v2.3（2026-12-09；v2.3 = M3 验收修订：mm_check 升级为双向审计（kind 分类 + chk_log/chk_map）、新增 mm_leaks 与 mm_ffree、T6G 12 项子测试。v2.2 = M2 验收修订：T2L 测试驱动重写为 13 项子测试 + t_fail 单行报告，修复 mm_free 错误路径 `add esp` 破坏 CF 的 bug。v2.1 = M0 联调修订：文本输出改用 WriteFile、显式 .386、build.bat 自动初始化 VS x86 环境。v2.0 为 IA-32 适配版：原 v1.0 是 16 位 8086/DOSBox 方案，应课程实际教学环境全面改版）
 > 本文档是本项目**唯一权威规格**（Single Source of Truth）
 > 运行形态：Windows 控制台 · 纯 IA-32 汇编（MASM）· 无 CRT
 
@@ -439,6 +439,7 @@ HUD 行2：`handles=12/256 alloc=340 free=328 fail=2 moved=7 corrupt=1 peak=2000
 | mm_init | – | CF/EAX | 全部 | s_poolalloc → 位图/链表/句柄表/统计清零、free_head[16]=0、magic 结点 |
 | mm_alloc | ECX=size | EAX=句柄 | 保留 EBX,ESI,EDI,EBP | 总控：size 校验(1..MAX_PAYLOAD) → h_take → 策略体 → 记账 |
 | mm_free | EBX=句柄 | CF/EAX | 同上 | 总控：h_valid → 锁检 → g_verify → 策略体 → h_release → 记账 |
+| mm_ffree | EBX=句柄 | CF/EAX | 同上 | 强制释放：跳过 g_verify（corruption 恢复），锁检保留；s_corrupt +1 |
 | mm_resize | EBX=句柄, ECX=新尺寸 | CF/EAX | 同上 | 总控 + 策略体（§4.5.6） |
 | mm_defrag | – | EAX=移动块数, EDX=回收字节 | 同上 | §4.5.5 |
 | mm_largest | – | EAX=最大空闲块字节 | EAX,ECX,EDX | free_head[16..0] 首个非 NIL |
@@ -886,7 +887,7 @@ Spec: §4.8, §8 M6, §11.3. Acceptance: §8 M6 rows ①②③.
 - [x] M0 环境与骨架（IA-32：build.bat 自动经 vswhere/vcvars32 初始化 VS 工具链；构建与运行已于 2026-12-08 在本机验证通过）
 - [x] M1 伙伴系统核心（2026-12-09 验收①-⑤全部通过）
 - [x] M2 句柄与锁（2026-12-09 验收①-⑤全部通过，T2L 13 项子测试零失败；顺带修复 mm_free 错误路径 `add esp,4` 位于 `stc` 之后导致 CF 被清除的 bug——该 bug 会使 E_LOCKED/E_CORRUPT 路径以"成功"返回）
-- [ ] M3 防护与统计
+- [x] M3 防护与统计（2026-12-09 验收①-⑤全部通过，T6G 12 项子测试零失败；mm_check 升级为双向审计并落地 kind 分类的 chk_log/chk_map，新增 mm_leaks 与 mm_ffree）
 - [ ] M4 Shell 与可视化
 - [ ] M5 整理与对比
 - [ ] M6 集成与报告

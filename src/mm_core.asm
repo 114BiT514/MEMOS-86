@@ -1,7 +1,7 @@
 ; =====================================================================
 ; MEMOS-86 - src/mm_core.asm - total-control API + buddy core [TASK M1-1/2]
 ; ---------------------------------------------------------------------
-; Exports: mm_init, mm_alloc, mm_free, mm_largest, mm_freeram
+; Exports: mm_init, mm_alloc, mm_free, mm_ffree, mm_largest, mm_freeram
 ;          pool_base, free_head, bit_test, bit_set, bit_clr
 ; Internals: push_front, unlink, bd_alloc_body, bd_free_body
 ; CLOBBER NOTE: unlink / push_front destroy ESI and EDI (they use them as
@@ -15,7 +15,7 @@
         INCLUDE memos.inc
         INCLUDE win32.inc
 
-PUBLIC  mm_init, mm_alloc, mm_free, mm_largest, mm_freeram, pool_base
+PUBLIC  mm_init, mm_alloc, mm_free, mm_ffree, mm_largest, mm_freeram, pool_base
 PUBLIC  free_head, bit_test, bit_set, bit_clr
 EXTERN  handles:BYTE, bm_alloc:BYTE, bm_free:BYTE
 EXTERN  s_alloc:DWORD, s_free:DWORD, s_fail:DWORD, s_corrupt:DWORD
@@ -532,6 +532,61 @@ mf_pop:
     pop     ebx
     ret
 mm_free ENDP
+
+; ---------------------------------------------------------------------
+; mm_ffree - force free: skips guard verification (corruption recovery)
+; in:  EBX = handle
+; out: CF=0 ok / CF=1 + EAX = E_BADHND | E_LOCKED
+; preserves: EBX, ESI, EDI, EBP
+; note: locked blocks are still rejected; s_corrupt is counted because
+;       the block is released without passing the canary check
+; ---------------------------------------------------------------------
+mm_ffree PROC
+    push    ebx
+    push    edi
+    push    esi
+    mov     eax, ebx
+    call    h_valid             ; ok: EDX=off, ECX=size, AL=order
+    jnc     ff_vok
+    jmp     ff_fail0
+ff_vok:
+    push    ecx                 ; [esp]=size, [esp+4]=ESIc, [esp+8]=EDIc, [esp+12]=h
+    mov     ecx, [esp+12]       ; h
+    shl     ecx, 4
+    mov     ebx, OFFSET handles
+    movzx   eax, byte ptr [ebx+ecx+H_LOCK]
+    test    al, al
+    jz      ff_nolock
+    mov     eax, E_LOCKED
+    stc
+    jmp     ff_fail
+ff_nolock:
+    inc     s_corrupt           ; forced release of an unverified block
+    movzx   eax, byte ptr [ebx+ecx+H_ORDER]
+    mov     ecx, [esp]          ; size
+    call    bd_free_body        ; clobbers EAX,ECX,EDX,EBX,ESI,EDI
+    mov     ebx, [esp+12]       ; reload h
+    call    h_release
+    mov     eax, [esp]          ; size
+    sub     s_use, eax
+    inc     s_free
+    add     esp, 4              ; pop size
+    clc
+    jmp     ff_pop
+ff_fail0:
+    inc     s_fail
+    stc
+    jmp     ff_pop
+ff_fail:
+    inc     s_fail
+    add     esp, 4              ; pop size - ADD clobbers CF, so it MUST go before stc
+    stc
+ff_pop:
+    pop     esi
+    pop     edi
+    pop     ebx
+    ret
+mm_ffree ENDP
 
 ; ---------------------------------------------------------------------
 ; mm_largest - largest free block in bytes
