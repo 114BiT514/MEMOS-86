@@ -16,7 +16,7 @@
         INCLUDE win32.inc
 
 PUBLIC  mm_init, mm_alloc, mm_free, mm_ffree, mm_largest, mm_freeram, pool_base
-PUBLIC  free_head, bit_test, bit_set, bit_clr
+PUBLIC  free_head, bit_test, bit_set, bit_clr, strategy
 EXTERN  handles:BYTE, bm_alloc:BYTE, bm_free:BYTE
 EXTERN  s_alloc:DWORD, s_free:DWORD, s_fail:DWORD, s_corrupt:DWORD
 EXTERN  s_use:DWORD, s_peak:DWORD, s_req:DWORD

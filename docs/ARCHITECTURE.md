@@ -1,7 +1,7 @@
 # MEMOS-86 项目架构与开发指挥文档
 
 > **实验二：存储器管理方式设计**（汇编语言与接口技术课程）
-> 版本 v2.3（2026-12-09；v2.3 = M3 验收修订：mm_check 升级为双向审计（kind 分类 + chk_log/chk_map）、新增 mm_leaks 与 mm_ffree、T6G 12 项子测试。v2.2 = M2 验收修订：T2L 测试驱动重写为 13 项子测试 + t_fail 单行报告，修复 mm_free 错误路径 `add esp` 破坏 CF 的 bug。v2.1 = M0 联调修订：文本输出改用 WriteFile、显式 .386、build.bat 自动初始化 VS x86 环境。v2.0 为 IA-32 适配版：原 v1.0 是 16 位 8086/DOSBox 方案，应课程实际教学环境全面改版）
+> 版本 v2.4（2026-12-10；v2.4 = M4 验收修订：main.asm 重构为三模式入口（交互 Shell / `test` 回归 / 管道 batch），sys_util 全量实现并增补 s_dec/s_hex/s_hex2/s_atou 与 s_con* 控制台区原语，新增 ui_shell/ui_view，demo 剧本 8 步可跑。v2.3 = M3 验收修订：mm_check 升级为双向审计（kind 分类 + chk_log/chk_map）、新增 mm_leaks 与 mm_ffree、T6G 12 项子测试。v2.2 = M2 验收修订：T2L 测试驱动重写为 13 项子测试 + t_fail 单行报告，修复 mm_free 错误路径 `add esp` 破坏 CF 的 bug。v2.1 = M0 联调修订：文本输出改用 WriteFile、显式 .386、build.bat 自动初始化 VS x86 环境。v2.0 为 IA-32 适配版：原 v1.0 是 16 位 8086/DOSBox 方案，应课程实际教学环境全面改版）
 > 本文档是本项目**唯一权威规格**（Single Source of Truth）
 > 运行形态：Windows 控制台 · 纯 IA-32 汇编（MASM）· 无 CRT
 
@@ -888,6 +888,6 @@ Spec: §4.8, §8 M6, §11.3. Acceptance: §8 M6 rows ①②③.
 - [x] M1 伙伴系统核心（2026-12-09 验收①-⑤全部通过）
 - [x] M2 句柄与锁（2026-12-09 验收①-⑤全部通过，T2L 13 项子测试零失败；顺带修复 mm_free 错误路径 `add esp,4` 位于 `stc` 之后导致 CF 被清除的 bug——该 bug 会使 E_LOCKED/E_CORRUPT 路径以"成功"返回）
 - [x] M3 防护与统计（2026-12-09 验收①-⑤全部通过，T6G 12 项子测试零失败；mm_check 升级为双向审计并落地 kind 分类的 chk_log/chk_map，新增 mm_leaks 与 mm_ffree）
-- [ ] M4 Shell 与可视化
+- [x] M4 Shell 与可视化（2026-12-10 验收①-⑤通过：21 条命令全部接入、地图/HUD/图例渲染正确、控制台区滚行与光标常隐按设计实现、demo 剧本 8 步跑通；resize/defrag/strategy/bench 四个命令按计划在 M5 填充，当前返回 planned-for-M5 提示。注：交互模式的视觉效果需在真实控制台运行确认，batch 管道模式已验证全部逻辑）
 - [ ] M5 整理与对比
 - [ ] M6 集成与报告

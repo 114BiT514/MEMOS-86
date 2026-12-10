@@ -1,8 +1,11 @@
 ; =====================================================================
-; MEMOS-86 - src/main.asm - M1+M2 test driver (temporary)  [TASK M1-2/M2]
+; MEMOS-86 - src/main.asm - entry + regression transcript  [TASK M0/M4]
 ; ---------------------------------------------------------------------
-; Replaces the M0 bootstrap with the M1+M2 acceptance transcripts per
-; ARCHITECTURE.md section 8:
+; Modes (command line / handle types):
+;   memos.exe        -> interactive shell (ui_shell)
+;   memos.exe test   -> M1-M3 acceptance transcript, exit 0 = pass
+;   memos.exe < pipe -> batch mode (piped commands, text output)
+; Test transcript (kept as the regression harness):
 ;   T1: alloc 1024 x3            -> h=0/1/2, off=0/2048/4096
 ;   T2: free h=1; alloc 512      -> new block at off=2048 (split reuse)
 ;   T2L: M2 handle/lock subtests 1-13 (t_fail reports each failure)
@@ -10,8 +13,8 @@
 ;   T4: 1000 random alloc/free   -> counters printed, audit clean
 ;   T5: free all, final audit    -> mm_check == 0
 ;   T6G: M3 guard/diag subtests 1-12 (corruption, ffree, leaks, stats)
-; Exit code 0 = all assertions passed, 1 = failures.
-; Printing helpers here are temporary (replaced by ui_* at M4).
+; Exit code 0 = all assertions passed, 1 = failures (test mode).
+; Printing helpers here belong to the transcript (the shell uses ui_*).
 ; =====================================================================
         .386
         .MODEL  FLAT
@@ -23,16 +26,15 @@
 EXTERN  mm_init:PROC, mm_alloc:PROC, mm_free:PROC, mm_ffree:PROC
 EXTERN  mm_largest:PROC, mm_lock:PROC, mm_unlock:PROC
 EXTERN  mm_freeram:PROC, mm_check:PROC, mm_leaks:PROC, bit_test:PROC
-EXTERN  s_rand:PROC
+EXTERN  s_rand:PROC, s_console_init:PROC, shell_main:PROC
+EXTERN  hstdout:DWORD, written:DWORD
 EXTERN  handles:BYTE, free_head:DWORD, bm_free:BYTE, pool_base:DWORD
 EXTERN  chk_map:BYTE, chk_log:BYTE, leak_buf:BYTE
 EXTERN  s_alloc:DWORD, s_free:DWORD, s_fail:DWORD, s_corrupt:DWORD
 EXTERN  s_moved:DWORD, s_use:DWORD, s_peak:DWORD, s_req:DWORD
-PUBLIC  hstdout, written
 
 .DATA
-hstdout         DD ?
-written         DD ?
+run_mode        DD 0                ; 0 = shell, 1 = regression transcript
 err_count       DD 0
 t4_aok          DD 0
 t4_afail        DD 0
@@ -49,8 +51,11 @@ decbuf          DB 12 DUP(?)
 
 msg_crlf        DB 0Dh, 0Ah
 msg_0x          DB '0x'
-msg_banner      DB 'MEMOS-86 M1+M2 test driver', 0Dh, 0Ah
+msg_banner      DB 'MEMOS-86 M1-M3 regression transcript', 0Dh, 0Ah
 msg_banner_len  EQU $ - msg_banner
+msg_banner_sh   DB 'MEMOS-86 interactive shell (IA-32, 1MB buddy pool)', 0Dh, 0Ah
+                DB 'type help for commands - map renders the memory view', 0Dh, 0Ah
+msg_banner_sh_len EQU $ - msg_banner_sh
 msg_t1          DB '[T1] alloc 1024 -> h='
 msg_t1_len      EQU $ - msg_t1
 msg_off         DB ' off='
@@ -296,20 +301,54 @@ t_fail ENDP
 ; main flow
 ; ---------------------------------------------------------------------
 start:
-    invoke  GetStdHandle, STD_OUTPUT_HANDLE
-    mov     hstdout, eax
-
-    mov     esi, OFFSET msg_banner
-    mov     ecx, msg_banner_len
-    call    puts
+    call    s_console_init      ; handles, console detection, hide cursor
+    invoke  GetCommandLineA
+    call    scan_test           ; EAX = 1 if the command line says "test"
+    mov     run_mode, eax
 
     call    mm_init
     jnc     t_init_ok
     mov     esi, OFFSET msg_mmifail
     mov     ecx, msg_mmifail_len
     call    puts
-    invoke  ExitProcess, 1
+    invoke  ExitProcess, 9      ; E_DOSMEM: pool allocation failed
 t_init_ok:
+    cmp     dword ptr run_mode, 0
+    jne     do_tests
+    ; interactive console (or piped batch - the shell detects it):
+    mov     esi, OFFSET msg_banner_sh
+    mov     ecx, msg_banner_sh_len
+    call    puts
+    call    shell_main
+    invoke  ExitProcess, 0
+do_tests:
+    mov     esi, OFFSET msg_banner
+    mov     ecx, msg_banner_len
+    call    puts
+    xor     ebx, ebx            ; i = 0
+    jmp     t1_loop             ; enter the transcript (scan_test follows)
+
+; ---------------------------------------------------------------------
+; scan_test - EAX = 1 if the command line contains "test", else 0
+; clobbers: EAX, ESI
+; ---------------------------------------------------------------------
+scan_test PROC
+    invoke  GetCommandLineA
+    mov     esi, eax
+sc_loop:
+    cmp     dword ptr [esi], 74736574h   ; "test" little-endian
+    je      sc_yes
+    cmp     byte ptr [esi], 0
+    je      sc_no
+    inc     esi
+    jmp     sc_loop
+sc_yes:
+    mov     eax, 1
+    ret
+sc_no:
+    xor     eax, eax
+    ret
+scan_test ENDP
 
     ; ================= T1: alloc 1024 x3 =================
     xor     ebx, ebx            ; i = 0

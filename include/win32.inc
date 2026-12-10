@@ -17,6 +17,11 @@ PAGE_READWRITE       EQU 4
 GetStdHandle                PROTO STDCALL :DWORD
 WriteFile                   PROTO STDCALL :DWORD,:DWORD,:DWORD,:DWORD,:DWORD
 ReadFile                    PROTO STDCALL :DWORD,:DWORD,:DWORD,:DWORD,:DWORD
+GetCommandLineA             PROTO STDCALL
+GetConsoleMode              PROTO STDCALL :DWORD,:DWORD
+GetConsoleScreenBufferInfo  PROTO STDCALL :DWORD,:DWORD
+ScrollConsoleScreenBufferA  PROTO STDCALL :DWORD,:DWORD,:DWORD,:DWORD,:DWORD
+WriteConsoleOutputA         PROTO STDCALL :DWORD,:DWORD,:DWORD,:DWORD,:DWORD
 SetConsoleTextAttribute     PROTO STDCALL :DWORD,:DWORD
 SetConsoleCursorPosition    PROTO STDCALL :DWORD,:DWORD
 GetConsoleCursorInfo        PROTO STDCALL :DWORD,:DWORD
