@@ -3,7 +3,7 @@
 ; ---------------------------------------------------------------------
 ; Modes (command line / handle types):
 ;   memos.exe        -> interactive shell (ui_shell)
-;   memos.exe test   -> M1-M3 acceptance transcript, exit 0 = pass
+;   memos.exe test   -> M1-M5 acceptance transcript, exit 0 = pass
 ;   memos.exe < pipe -> batch mode (piped commands, text output)
 ; Test transcript (kept as the regression harness):
 ;   T1: alloc 1024 x3            -> h=0/1/2, off=0/2048/4096
@@ -27,6 +27,7 @@ EXTERN  mm_init:PROC, mm_alloc:PROC, mm_free:PROC, mm_ffree:PROC
 EXTERN  mm_largest:PROC, mm_lock:PROC, mm_unlock:PROC
 EXTERN  mm_freeram:PROC, mm_check:PROC, mm_leaks:PROC, bit_test:PROC
 EXTERN  s_rand:PROC, s_console_init:PROC, shell_main:PROC
+EXTERN  mm_setstrat:PROC, mm_defrag:PROC, mm_resize:PROC, bench_run:PROC
 EXTERN  hstdout:DWORD, written:DWORD
 EXTERN  handles:BYTE, free_head:DWORD, bm_free:BYTE, pool_base:DWORD
 EXTERN  chk_map:BYTE, chk_log:BYTE, leak_buf:BYTE
@@ -51,13 +52,18 @@ decbuf          DB 12 DUP(?)
 
 msg_crlf        DB 0Dh, 0Ah
 msg_0x          DB '0x'
-msg_banner      DB 'MEMOS-86 M1-M3 regression transcript', 0Dh, 0Ah
+msg_banner      DB 'MEMOS-86 M1-M5 regression transcript', 0Dh, 0Ah
 msg_banner_len  EQU $ - msg_banner
 msg_banner_sh   DB 'MEMOS-86 interactive shell (IA-32, 1MB buddy pool)', 0Dh, 0Ah
                 DB 'type help for commands - map renders the memory view', 0Dh, 0Ah
 msg_banner_sh_len EQU $ - msg_banner_sh
+msg_t7h         DB '[T7M] M5 reorg/bench tests', 0Dh, 0Ah
+msg_t7h_len     EQU $ - msg_t7h
+msg_t7f         DB '[T7M] subtest '
+msg_t7f_len     EQU $ - msg_t7f
 msg_t1          DB '[T1] alloc 1024 -> h='
 msg_t1_len      EQU $ - msg_t1
+msg_t1d         DB "*"
 msg_off         DB ' off='
 msg_off_len     EQU $ - msg_off
 msg_t2free      DB '[T2] free h='
@@ -1204,6 +1210,333 @@ t3g_lz:
     mov     ebx, 12
     call    tgchk
 t3g_done:
+    call    p_crlf
+
+    ; ================= T7M: M5 reorg/bench tests =================
+    ; Pool is empty and every handle slot is free here (post-T6G).
+    ; Subtests:
+    ;   1: 8 blocks, 3 holes -> defrag moves exactly 4 blocks;
+    ;      largest == freeram afterwards; payload survives (acceptance 1)
+    ;   2: defrag skips locked blocks, fills the hole below (acceptance 3)
+    ;   3: resize in-place keeps payload; cross-order move keeps it too,
+    ;      grown region zeroed (acceptance 6 + 2)
+    ;   4: strategy switch busy/live, ok/empty, FF first-fit reuse
+    ;      (acceptance 4)
+    ;   5: bench smoke BD + FF, 500 ops, check errors = 0 (acceptance 5)
+t7:
+    mov     esi, OFFSET msg_t7h
+    mov     ecx, msg_t7h_len
+    call    puts
+    mov     failpfx, OFFSET msg_t7f
+    mov     failpfxlen, msg_t7f_len
+
+    mov     esi, OFFSET msg_t1d
+    mov     ecx, 1
+    call    puts
+    ; --- subtest 1: holes + defrag ---
+    xor     ebx, ebx
+t7_a8:
+    mov     ecx, 512
+    call    mm_alloc            ; 8 blocks of 1024 bytes (order 6)
+    inc     ebx
+    cmp     ebx, 8
+    jb      t7_a8
+    mov     eax, pool_base
+    mov     byte ptr [eax+8], 77        ; fill h0 payload
+    mov     ebx, 1
+    call    mm_free
+    mov     ebx, 3
+    call    mm_free
+    mov     ebx, 6
+    call    mm_free
+    call    mm_freeram
+    mov     edi, eax            ; freeram
+    call    mm_largest
+    cmp     eax, edi            ; fragmented: largest < freeram
+    jb      t7_1a
+    mov     ebx, 1
+    xor     ecx, ecx
+    mov     eax, 1              ; got marker: largest >= freeram
+    call    t_fail
+t7_1a:
+    mov     esi, OFFSET msg_t1d
+    mov     ecx, 1
+    call    puts
+    call    mm_defrag
+    cmp     eax, 4              ; exactly four blocks move down
+    je      t7_1b
+    mov     esi, OFFSET msg_t1d
+    mov     ecx, 1
+    call    puts
+    mov     ebx, 1
+    mov     ecx, 4
+    call    t_fail              ; got = moved
+t7_1b:
+    call    mm_freeram
+    mov     edi, eax
+    call    mm_largest
+    cmp     eax, edi            ; largest == freeram after defrag
+    je      t7_1c
+    mov     ebx, 1
+    mov     ecx, edi
+    call    t_fail              ; got = largest
+t7_1c:
+    mov     eax, pool_base
+    cmp     byte ptr [eax+8], 77
+    je      t7_1d
+    mov     ebx, 1
+    mov     ecx, 77
+    xor     eax, eax
+    call    t_fail              ; got = payload byte
+t7_1d:
+    mov     eax, 2
+    call    get_off
+    cmp     eax, 1024           ; h2 compacted into the first hole
+    je      t7_1e
+    mov     ebx, 1
+    mov     ecx, 1024
+    call    t_fail              ; got = new off
+t7_1e:
+    mov     ebx, 0
+    call    mm_free
+    mov     ebx, 2
+    call    mm_free
+    mov     ebx, 4
+    call    mm_free
+    mov     ebx, 5
+    call    mm_free
+    mov     ebx, 7
+    call    mm_free
+    mov     esi, OFFSET msg_t1d
+    mov     ecx, 1
+    call    puts
+
+    ; --- subtest 2: locked block skipped ---
+    xor     ebx, ebx
+t7_a4:
+    mov     ecx, 512
+    call    mm_alloc            ; h0..h3 at 0/1024/2048/3072
+    inc     ebx
+    cmp     ebx, 4
+    jb      t7_a4
+    mov     ebx, 0
+    call    mm_free             ; hole at offset 0
+    mov     eax, 1
+    call    get_off
+    mov     ecx, pool_base
+    add     ecx, eax
+    add     ecx, 8
+    mov     byte ptr [ecx], 171 ; fill h1 (0ABh)
+    mov     ebx, 2
+    call    mm_lock             ; h2 stays put
+    call    mm_defrag
+    cmp     eax, 1              ; only h1 moves into the hole
+    je      t7_2a
+    mov     ebx, 2
+    mov     ecx, 1
+    call    t_fail              ; got = moved
+t7_2a:
+    mov     eax, 1
+    call    get_off
+    test    eax, eax
+    jz      t7_2b
+    mov     ebx, 2
+    xor     ecx, ecx
+    call    t_fail              ; got = new off of h1
+t7_2b:
+    mov     eax, pool_base
+    cmp     byte ptr [eax+8], 171
+    je      t7_2c
+    mov     ebx, 2
+    mov     ecx, 171
+    xor     eax, eax
+    call    t_fail              ; got = payload byte
+t7_2c:
+    mov     eax, 2
+    call    get_off
+    cmp     eax, 2048           ; locked block: offset unchanged
+    je      t7_2d
+    mov     ebx, 2
+    mov     ecx, 2048
+    call    t_fail              ; got = off of h2
+t7_2d:
+    mov     eax, 3
+    call    get_off
+    cmp     eax, 3072           ; h3 already at the cursor: no move
+    je      t7_2e
+    mov     ebx, 2
+    mov     ecx, 3072
+    call    t_fail              ; got = off of h3
+t7_2e:
+    mov     ebx, 2
+    call    mm_unlock
+    mov     ebx, 1
+    call    mm_free
+    mov     ebx, 2
+    mov     esi, OFFSET msg_t1d
+    mov     ecx, 1
+    call    puts
+    call    mm_free
+    mov     ebx, 3
+    call    mm_free
+
+    ; --- subtest 3: resize ---
+    mov     ecx, 512
+    call    mm_alloc
+    mov     ebx, eax            ; h0
+    xor     eax, eax
+    call    get_off
+    mov     ecx, pool_base
+    add     ecx, eax
+    add     ecx, 8
+    mov     byte ptr [ecx], 60  ; fill h0 (3Ch)
+    mov     ecx, 600
+    call    mm_resize           ; 612 <= 1024: in-place
+    test    eax, eax
+    jz      t7_3a
+    mov     ebx, 3
+    xor     ecx, ecx
+    call    t_fail              ; got = 1 (moved instead of in-place)
+t7_3a:
+    mov     eax, 0
+    call    get_off
+    mov     ecx, pool_base
+    add     ecx, eax
+    add     ecx, 8
+    cmp     byte ptr [ecx], 60  ; payload kept in place
+    je      t7_3b
+    movzx   eax, byte ptr [ecx] ; got = payload byte (ECX still the address)
+    mov     ebx, 3
+    mov     ecx, 60             ; expected
+    call    t_fail
+t7_3b:
+    mov     ecx, 1200
+    call    mm_resize           ; 1212 > 1024: cross-order move
+    cmp     eax, 1
+    je      t7_3c
+    mov     ebx, 3
+    mov     ecx, 1
+    call    t_fail              ; got = 0 (should have moved)
+t7_3c:
+    mov     eax, 0
+    call    get_off
+    mov     ecx, pool_base
+    add     ecx, eax
+    add     ecx, 8
+    cmp     byte ptr [ecx], 60  ; payload copied to the new block
+    je      t7_3d
+    movzx   eax, byte ptr [ecx] ; got (ECX still the address)
+    mov     ebx, 3
+    mov     ecx, 60             ; expected
+    call    t_fail
+t7_3d:
+    mov     eax, 0
+    call    get_off
+    mov     ecx, pool_base
+    add     ecx, eax
+    add     ecx, 8
+    add     ecx, 600            ; first byte of the grown region
+    cmp     byte ptr [ecx], 0   ; grown region zeroed
+    je      t7_3e
+    movzx   eax, byte ptr [ecx] ; got (ECX still the address)
+    mov     ebx, 3
+    xor     ecx, ecx            ; expected 0
+    call    t_fail
+t7_3e:
+    mov     ebx, 0
+    call    mm_free
+
+    ; --- subtest 4: strategy switch ---
+    mov     ecx, 100
+    call    mm_alloc            ; one live handle
+    mov     eax, STRAT_FF
+    call    mm_setstrat
+    jnc     t7_4a
+    cmp     eax, E_STRATBUSY
+    je      t7_4b
+t7_4a:
+    mov     ebx, 4
+    mov     ecx, E_STRATBUSY
+    call    t_fail              ; got = whatever mm_setstrat returned
+t7_4b:
+    mov     ebx, 0
+    call    mm_free
+    mov     eax, STRAT_FF
+    call    mm_setstrat
+    jnc     t7_4c
+    mov     ebx, 4
+    xor     ecx, ecx
+    call    t_fail              ; got = error code
+t7_4c:
+    mov     ecx, 512
+    call    mm_alloc            ; 528-byte block at 0
+    mov     ebx, eax
+    push    ebx                 ; hA
+    mov     ecx, 768
+    call    mm_alloc            ; 784-byte block at 528
+    mov     ebx, eax
+    push    ebx                 ; hB
+    mov     ecx, 100
+    call    mm_alloc            ; 112-byte block at 1312
+    mov     ebx, eax
+    push    ebx                 ; hC
+    pop     ebx                 ; hC
+    call    mm_free
+    pop     ebx                 ; hB -> hole at 528 (784 bytes)
+    call    mm_free
+    mov     ecx, 64
+    call    mm_alloc            ; need 5 granules: first fit into the hole
+    push    eax
+    call    get_off
+    cmp     eax, 528
+    je      t7_4d
+    mov     ebx, 4
+    mov     ecx, 528
+    call    t_fail              ; got = allocated offset
+t7_4d:
+    call    mm_check
+    push    eax
+    call    p_dec
+    pop     eax
+    add     err_count, eax
+    call    p_crlf
+    pop     eax                 ; the 64-byte handle
+    mov     ebx, eax
+    mov     esi, OFFSET msg_t1d
+    mov     ecx, 1
+    call    puts
+    call    mm_free
+    pop     ebx                 ; hA
+    call    mm_free
+    mov     eax, STRAT_BD
+    call    mm_setstrat
+    jnc     t7_5
+    mov     ebx, 4
+    xor     ecx, ecx
+    call    t_fail              ; got = error switching back to BD
+t7_5:
+    ; --- subtest 5: bench smoke under both strategies ---
+    mov     ecx, 500
+    call    bench_run
+    test    eax, eax
+    jz      t7_5a
+    mov     ebx, 5
+    xor     ecx, ecx
+    call    t_fail              ; got = check errors (BD)
+t7_5a:
+    mov     eax, STRAT_FF
+    call    mm_setstrat
+    mov     ecx, 500
+    call    bench_run
+    test    eax, eax
+    jz      t7_5b
+    mov     ebx, 5
+    xor     ecx, ecx
+    call    t_fail              ; got = check errors (FF)
+t7_5b:
+    mov     eax, STRAT_BD
+    call    mm_setstrat
+t7_done:
     call    p_crlf
 
     ; ================= summary =================

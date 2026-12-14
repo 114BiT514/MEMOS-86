@@ -1,0 +1,23 @@
+MEMOS-86 interactive shell (IA-32, 1MB buddy pool)
+type help for commands - map renders the memory view
+MEMOS> bench 5000
+dump: h=0x00C9DECE size=4
+ h=5000
+strategy=BD seed=1234 ops=5000
+alloc ok=2200 fail=0  free=2070  resize=730 (moved=222)
+ms=1  rate=5000000 ops/s   peak=1023
+frag before=0%  after=45%    check errors=0
+MEMOS> strategy ff
+strategy=FF
+MEMOS> bench 5000
+dump: h=0x00C9DECE size=4
+ h=5000
+strategy=FF seed=1234 ops=5000
+alloc ok=2200 fail=0  free=2070  resize=730 (moved=312)
+ms=1  rate=5000000 ops/s   peak=1023
+frag before=0%  after=2%    check errors=0
+MEMOS> strategy bd
+strategy=BD
+MEMOS> quit
+leaks: 0 live handle(s)
+bye

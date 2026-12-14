@@ -4,8 +4,7 @@
 ; shell_main runs the interactive console loop (ROW_CON area via the
 ; s_con* primitives) or, when stdin is redirected, a batch loop that
 ; assembles command lines from the pipe. All 21 commands of section
-; 4.8 are dispatched; resize/defrag/strategy/bench respond with a
-; "planned for M5" note until their modules land.
+; 4.8 are dispatched (M5 adds resize/defrag/strategy/bench).
 ; ---------------------------------------------------------------------
         .386
         .MODEL  FLAT
@@ -20,9 +19,10 @@ EXTERN  s_conputs:PROC, s_condec:PROC, s_connl:PROC, s_conprompt:PROC
 EXTERN  s_conhome:PROC, s_consync:PROC, s_cls:PROC, s_getline:PROC
 EXTERN  s_conscroll:PROC, s_confresh:PROC
 EXTERN  s_wait:PROC, s_atou:PROC
-EXTERN  mm_alloc:PROC, mm_free:PROC, mm_ffree:PROC, mm_lock:PROC
-EXTERN  mm_unlock:PROC, mm_check:PROC, mm_leaks:PROC, mm_largest:PROC
-EXTERN  mm_freeram:PROC, h_valid:PROC
+EXTERN  mm_alloc:PROC, mm_free:PROC, mm_ffree:PROC, mm_resize:PROC
+EXTERN  mm_defrag:PROC, mm_setstrat:PROC, bench_run:PROC, bfrag:PROC
+EXTERN  mm_lock:PROC, mm_unlock:PROC, mm_check:PROC, mm_leaks:PROC
+EXTERN  mm_largest:PROC, mm_freeram:PROC, h_valid:PROC
 EXTERN  handles:BYTE, pool_base:DWORD, chk_log:BYTE, leak_buf:BYTE
 EXTERN  strategy:DWORD
 EXTERN  s_alloc:DWORD, s_free:DWORD, s_fail:DWORD, s_corrupt:DWORD
@@ -55,10 +55,27 @@ msg_unk         DB 'unknown command - type help',0Ah
 msg_unk_len     EQU $ - msg_unk
 msg_badnum      DB 'invalid number',0Ah
 msg_badnum_len  EQU $ - msg_badnum
-msg_m5          DB 'not implemented yet - planned for M5',0Ah
-msg_m5_len      EQU $ - msg_m5
-msg_m5def       DB ' (auto-defrag retry arrives at M5)',0Ah
-msg_m5def_len   EQU $ - msg_m5def
+msg_autod       DB 'auto-defrag moved='
+msg_autod_len   EQU $ - msg_autod
+msg_rsok1       DB 'resize ok (in-place)',0Ah
+msg_rsok1_len   EQU $ - msg_rsok1
+msg_rsok2       DB 'resize ok (moved)',0Ah
+msg_rsok2_len   EQU $ - msg_rsok2
+msg_stratbd     DB 'strategy=BD',0Ah
+msg_stratbd_len EQU $ - msg_stratbd
+msg_stratff     DB 'strategy=FF',0Ah
+msg_stratff_len EQU $ - msg_stratff
+msg_us_strat    DB 'usage: strategy <bd|ff>',0Ah
+msg_us_strat_l  EQU $ - msg_us_strat
+msg_strbad      DB 'unknown strategy (use bd or ff)',0Ah
+msg_strbad_len  EQU $ - msg_strbad
+msg_us_bench    DB 'usage: bench [ops]',0Ah
+msg_us_bench_l  EQU $ - msg_us_bench
+msg_dfropen     DB 'defrag: moved='
+msg_dfropen_len EQU $ - msg_dfropen
+msg_dfr2        DB ' largest+='
+msg_dfr2_len    EQU $ - msg_dfr2
+as_size         DD ?                ; alloc retry scratch
 msg_allocok     DB 'alloc -> h='
 msg_allocok_len EQU $ - msg_allocok
 msg_allocf      DB 'alloc failed: '
@@ -167,14 +184,14 @@ msg_help    DB 'commands (args decimal, handles 0..255):',0Ah
     DB '  lock <h>           unlock <h>      fill <h> <byte>',0Ah
     DB '  dump <h> [len]     corrupt <h>     check',0Ah
     DB '  leaks              map             stats',0Ah
-    DB '  resize (M5)        defrag (M5)     strategy (M5)',0Ah
-    DB '  bench (M5)         demo            cls',0Ah
+    DB '  resize <h> <size>  defrag          strategy <bd|ff>',0Ah
+    DB '  bench [ops]        demo            cls',0Ah
     DB '  about              quit',0Ah
 msg_help_len    EQU $ - msg_help
 msg_about   DB 'MEMOS-86 - experiment 2: memory manager design',0Ah
     DB '  IA-32 assembly, 1MB buddy pool, handle indirection,',0Ah
     DB '  canary guard, console memory map',0Ah
-    DB '  build: M4 (shell+view), core M1-M3',0Ah
+    DB '  build: M5 (reorg+FF+bench), core M1-M4',0Ah
 msg_about_len   EQU $ - msg_about
 msg_quit        DB 'bye',0Ah
 msg_quit_len    EQU $ - msg_quit
@@ -196,8 +213,12 @@ msg_dm3a        DB ' at '
 msg_dm3a_len    EQU $ - msg_dm3a
 msg_dm3b        DB ' (heap tail - holes too small)',0Ah
 msg_dm3b_len    EQU $ - msg_dm3b
-msg_dm4         DB '[demo] defrag: not implemented until M5',0Ah
+msg_dm4         DB '[demo] defrag moved='
 msg_dm4_len     EQU $ - msg_dm4
+msg_dm4b        DB ' frag after='
+msg_dm4b_len    EQU $ - msg_dm4b
+msg_pct2        DB '%',0Ah
+msg_pct2_len    EQU $ - msg_pct2
 msg_dm5         DB '[demo] fill h=0 55h, dump:',0Ah
 msg_dm5_len     EQU $ - msg_dm5
 msg_dm6         DB '[demo] corrupt h=2, check, ffree h=2',0Ah
@@ -820,15 +841,24 @@ h_alloc PROC
     mov     ecx, argvl[4]
     call    s_atou
     jc      ha_bad
+    mov     as_size, eax
     mov     ecx, eax
     call    mm_alloc
     jnc     ha_ok
     call    err_report          ; preserves EAX
     cmp     eax, E_NOMEM
     jne     ha_ret
-    mov     esi, OFFSET msg_m5def
-    mov     ecx, msg_m5def_len
+    ; auto-defrag retry (section 4.8):
+    call    mm_defrag
+    mov     esi, OFFSET msg_autod
+    mov     ecx, msg_autod_len
     call    s_conputs
+    call    s_condec
+    call    s_connl
+    mov     ecx, as_size
+    call    mm_alloc
+    jnc     ha_ok
+    call    err_report
     jmp     ha_ret
 ha_ok:
     mov     ebx, eax            ; handle
@@ -942,30 +972,167 @@ hf_ret4:
 h_unlock ENDP
 
 h_resize PROC
-    mov     esi, OFFSET msg_m5
-    mov     ecx, msg_m5_len
+    cmp     dword ptr argc, 3
+    jne     rs_u
+    mov     esi, argv[4]
+    mov     ecx, argvl[4]
+    call    s_atou
+    jc      rs_bad
+    mov     ebx, eax            ; handle
+    mov     esi, argv[8]
+    mov     ecx, argvl[8]
+    call    s_atou
+    jc      rs_bad
+    mov     ecx, eax            ; new size
+    call    mm_resize
+    jnc     rs_ok
+    call    err_report
+    jmp     rs_ret
+rs_ok:
+    mov     esi, OFFSET msg_rsok1
+    mov     ecx, msg_rsok1_len
+    cmp     eax, 1
+    jne     rs_p
+    mov     esi, OFFSET msg_rsok2
+    mov     ecx, msg_rsok2_len
+rs_p:
     call    s_conputs
+    call    maybe_view
+    jmp     rs_ret
+rs_bad:
+    mov     esi, OFFSET msg_badnum
+    mov     ecx, msg_badnum_len
+    call    s_conputs
+    jmp     rs_ret
+rs_u:
+    mov     esi, OFFSET msg_us_rs
+    mov     ecx, msg_us_rs_l
+    call    s_conputs
+rs_ret:
     ret
 h_resize ENDP
 
 h_defrag PROC
-    mov     esi, OFFSET msg_m5
-    mov     ecx, msg_m5_len
+    call    mm_defrag           ; EAX = moved, EDX = largest delta
+    mov     ebx, eax            ; both survive the s_con* calls
+    mov     edi, edx
+    mov     esi, OFFSET msg_dfropen
+    mov     ecx, msg_dfropen_len
     call    s_conputs
+    mov     eax, ebx
+    call    s_condec
+    mov     esi, OFFSET msg_dfr2
+    mov     ecx, msg_dfr2_len
+    call    s_conputs
+    mov     eax, edi
+    call    s_condec
+    call    s_connl
+    call    maybe_view
     ret
 h_defrag ENDP
 
 h_strategy PROC
-    mov     esi, OFFSET msg_m5
-    mov     ecx, msg_m5_len
+    cmp     dword ptr argc, 2
+    jne     st_u
+    mov     esi, argv[4]
+    mov     ecx, argvl[4]
+    cmp     ecx, 2
+    jne     st_bad
+    mov     ax, word ptr [esi]
+    cmp     ax, 6462h           ; 'bd'
+    je      st_bd
+    cmp     ax, 6666h           ; 'ff'
+    je      st_ff
+st_bad:
+    mov     esi, OFFSET msg_strbad
+    mov     ecx, msg_strbad_len
     call    s_conputs
+    jmp     st_ret
+st_bd:
+    xor     eax, eax
+    jmp     st_go
+st_ff:
+    mov     eax, STRAT_FF
+st_go:
+    call    mm_setstrat
+    jnc     st_ok
+    call    err_report
+    jmp     st_ret
+st_ok:
+    mov     eax, strategy
+    cmp     eax, STRAT_FF
+    je      st_pff
+    mov     esi, OFFSET msg_stratbd
+    jmp     st_pp
+st_pff:
+    mov     esi, OFFSET msg_stratff
+st_pp:
+    mov     ecx, msg_stratbd_len
+    call    s_conputs
+    call    maybe_view
+st_ret:
     ret
+st_u:
+    mov     esi, OFFSET msg_us_strat
+    mov     ecx, msg_us_strat_l
+    call    s_conputs
+    jmp     st_ret
 h_strategy ENDP
 
 h_bench PROC
-    mov     esi, OFFSET msg_m5
-    mov     ecx, msg_m5_len
+    mov     ecx, 10000          ; default
+    cmp     dword ptr argc, 2
+    jb      bn_go
+    ja      bn_u
+    mov     esi, argv[4]
+    mov     ecx, argvl[4]
+    push    esi
+    push    ecx
+    mov     esi, OFFSET msg_dump0
+    mov     ecx, msg_dump0_len
     call    s_conputs
+    mov     esi, OFFSET msg_h
+    mov     ecx, msg_h_len
+    call    s_conputs
+    mov     eax, [esp+4]
+    call    s_hex
+    mov     esi, OFFSET msg_size
+    mov     ecx, msg_size_len
+    call    s_conputs
+    mov     eax, [esp]
+    call    s_condec
+    call    s_connl
+    pop     ecx
+    pop     esi
+    call    s_atou
+    push    eax
+    mov     esi, OFFSET msg_h
+    mov     ecx, msg_h_len
+    call    s_conputs
+    pop     eax
+    push    eax
+    call    s_condec
+    call    s_connl
+    pop     eax
+    jc      bn_bad
+    mov     ecx, eax            ; s_atou zeroes ECX - reload the op count
+    jmp     bn_go
+bn_go:
+    jecxz   bn_bad
+    call    bench_run
+    jnc     bn_ret
+    call    err_report
+    jmp     bn_ret
+bn_bad:
+    mov     esi, OFFSET msg_badnum
+    mov     ecx, msg_badnum_len
+    call    s_conputs
+    jmp     bn_ret
+bn_u:
+    mov     esi, OFFSET msg_us_bench
+    mov     ecx, msg_us_bench_l
+    call    s_conputs
+bn_ret:
     ret
 h_bench ENDP
 
@@ -1258,6 +1425,19 @@ dm_a8:
     mov     esi, OFFSET msg_dm4
     mov     ecx, msg_dm4_len
     call    s_conputs
+    call    mm_defrag           ; EAX = moved
+    mov     ebx, eax
+    call    s_condec
+    mov     esi, OFFSET msg_dm4b
+    mov     ecx, msg_dm4b_len
+    call    s_conputs
+    call    bfrag
+    call    s_condec
+    mov     esi, OFFSET msg_pct2
+    mov     ecx, msg_pct2_len
+    call    s_conputs
+    call    view_map
+    call    dwait
     mov     esi, OFFSET msg_dm5
     mov     ecx, msg_dm5_len
     call    s_conputs

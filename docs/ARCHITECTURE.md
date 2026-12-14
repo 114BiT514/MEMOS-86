@@ -889,5 +889,10 @@ Spec: §4.8, §8 M6, §11.3. Acceptance: §8 M6 rows ①②③.
 - [x] M2 句柄与锁（2026-12-09 验收①-⑤全部通过，T2L 13 项子测试零失败；顺带修复 mm_free 错误路径 `add esp,4` 位于 `stc` 之后导致 CF 被清除的 bug——该 bug 会使 E_LOCKED/E_CORRUPT 路径以"成功"返回）
 - [x] M3 防护与统计（2026-12-09 验收①-⑤全部通过，T6G 12 项子测试零失败；mm_check 升级为双向审计并落地 kind 分类的 chk_log/chk_map，新增 mm_leaks 与 mm_ffree）
 - [x] M4 Shell 与可视化（2026-12-10 验收①-⑤通过：21 条命令全部接入、地图/HUD/图例渲染正确、控制台区滚行与光标常隐按设计实现、demo 剧本 8 步跑通；resize/defrag/strategy/bench 四个命令按计划在 M5 填充，当前返回 planned-for-M5 提示。注：交互模式的视觉效果需在真实控制台运行确认，batch 管道模式已验证全部逻辑）
-- [ ] M5 整理与对比
+- [x] M5 整理与对比（2026-12-14 验收通过：`memos.exe test` T7M 5 项子测试全绿、M1-M4 断言零回归，exit=0；demo/bench 全流程 batch 冒烟通过。落地内容与实施修订：
+  - **尾跨度（TS）混合**：mm_defrag 的尾部空隙不再贪心切割成 buddy 块，而是整体作为一个自由跨度 `[ts_lo, ts_hi)`——defrag 后 `largest == freeram`（frag=0%）在数学上才可达成。分配在 buddy 链耗尽后从跨度两端按对齐切割，释放相邻即并回；TS 仅由 defrag 诞生、切换策略时清空，M1-M4 行为逐位不变
+  - mm_largest / mm_freeram 按策略分流（FF 走自身空闲链，BD 走 buddy 链 + TS）——修复 FF 模式下顺着 stale buddy 指针走出 123MB 假空闲的 bug
+  - ff_free_body 粒度改为显式参数（调用方传 H_BLK/16 全块粒度；resize 搬移路径须在重分配前快照旧粒度）——修复"先缩后搬"把缩水部分永久漏出空闲链的 bug（FF bench 后曾丢失 41520 字节）
+  - bench 修复三处：b_doresize 双 push 单 pop 栈失衡、mm_leaks 破坏 ECX 后 ops 参数失效、b_dofree 误用负载选择值 r 当活跃索引（曾致 46 次失败释放 + 21 句柄泄漏）；审计间隔收紧为 200 ops，frag 测量点移至负载结束（清理前）——同负载下 BD frag=45% vs FF frag=2%，对比实验数据就位
+  - 报告素材：docs/bench_m5.txt（双策略 5000 op 同种子对比）、docs/demo_m5.txt（demo 剧本转录）、run_m5_v2.txt（M1-M5 验收转录））
 - [ ] M6 集成与报告
